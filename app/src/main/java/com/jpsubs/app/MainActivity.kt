@@ -123,6 +123,7 @@ private fun HomeScreen() {
     }
 
     fun launchCapture() {
+        message = "On Android's prompt, choose “Entire screen” – only the sound is used."
         val mpm = ctx.getSystemService(MediaProjectionManager::class.java)
         captureLauncher.launch(mpm.createScreenCaptureIntent())
     }

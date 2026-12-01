@@ -25,32 +25,34 @@ import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.LinkedBlockingDeque
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
 
 /**
  * Background engine:
  *  1. listens to the sound other apps play (or the microphone),
  *  2. a voice detector finds where each spoken line starts and ends,
- *  3. Whisper turns the line into English while it is still being spoken (live preview)
- *     and again, final, ~0.3 s after the speaker stops.
+ *  3. Whisper shows a live preview while the line is spoken, and the final line
+ *     ~0.3 s after the speaker stops. A preview in progress is cancelled the moment
+ *     a finished line is waiting, so finals never queue behind previews.
  */
 class CaptionService : Service() {
 
-    private class Job(val id: Int, val audio: FloatArray, val final: Boolean, val endedAt: Long)
+    private class Job(val phrase: Int, val audio: FloatArray, val final: Boolean, val endedAt: Long)
 
     private val main = Handler(Looper.getMainLooper())
     private var projection: MediaProjection? = null
     private var recorder: AudioRecord? = null
-    private var whisper = 0L
-    private var vad = 0L
-    private lateinit var overlay: SubtitleOverlay
+    private var overlay: SubtitleOverlay? = null
     @Volatile private var running = false
 
     private val finals = LinkedBlockingDeque<Job>()
     private val partial = AtomicReference<Job?>(null)
-    private val busy = AtomicBoolean(false)
-    @Volatile private var lastFinalId = -1
+    /** Sequence number of the Whisper run in progress (-1 = idle) and whether it is a preview. */
+    private val currentSeq = AtomicInteger(-1)
+    @Volatile private var currentIsPreview = false
+    @Volatile private var lastFinalPhrase = -1
     private var engineThread: Thread? = null
     private var captureThread: Thread? = null
 
@@ -71,76 +73,81 @@ class CaptionService : Service() {
             else @Suppress("DEPRECATION") intent?.getParcelableExtra<Intent>(EXTRA_DATA)
             if (code != Activity.RESULT_OK || data == null) { stopSelf(); return START_NOT_STICKY }
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            // Note: we never create a virtual display, so no screen image is ever captured.
-            projection = mpm.getMediaProjection(code, data)?.also {
+            // We never create a virtual display, so no screen image is ever captured.
+            projection = runCatching { mpm.getMediaProjection(code, data) }.getOrNull()?.also {
                 it.registerCallback(object : MediaProjection.Callback() {
-                    override fun onStop() { stopSelf() }
+                    override fun onStop() { if (running) stopSelf() }
                 }, main)
             }
             if (projection == null) { stopSelf(); return START_NOT_STICKY }
         }
 
         running = true
-        isRunning = true
-        overlay = SubtitleOverlay(this).also { it.show() }
-        overlay.status("Warming up…")
-        startEngine(source)
+        state = State.RUNNING
+        finals.clear(); partial.set(null); lastFinalPhrase = -1
+        overlay = SubtitleOverlay(this).also { it.show(); it.status("Warming up…") }
+        val previous = shutdownThread
+        engineThread = Thread({
+            // If the last session is still finishing its shutdown, wait for it first.
+            runCatching { previous?.join(8000) }
+            runEngine(source)
+        }, "speech-engine").apply { priority = Thread.MAX_PRIORITY; start() }
         return START_NOT_STICKY
     }
 
     // ------------------------------------------------------------------ engine
-    private fun startEngine(source: Source) {
-        engineThread = Thread({
-            Models.install(this)
-            whisper = Native.whisperInit(Models.file(this, Models.WHISPER).absolutePath)
-            vad = Native.vadInit(Models.file(this, Models.VAD).absolutePath)
-            if (whisper == 0L || vad == 0L) {
-                overlay.status("Could not load the speech model")
-                main.postDelayed({ stopSelf() }, 3000)
-                return@Thread
-            }
-            // Warm-up run so the first real line isn't slow.
-            Native.whisperRun(whisper, FloatArray(SAMPLE_RATE + 1600), THREADS, 1, 0, 96, "")
-            if (!startCapture(source)) return@Thread
-            overlay.status("Listening")
+    private fun runEngine(source: Source) {
+        if (!Engine.ensureLoaded(this)) {
+            overlay?.status("Could not load the speech model")
+            main.postDelayed({ stopSelf() }, 3000)
+            return
+        }
+        if (!running) return
+        Native.vadReset(Engine.vad)
+        if (!startCapture(source)) return
+        overlay?.status("Listening")
 
-            val accurate = Prefs.accurate(this)
-            val mode = if (Prefs.japanese(this)) 1 else 0
-            val showDelay = Prefs.showDelay(this)
-            var prevLine = ""
+        val accurate = Prefs.accurate(this)
+        val mode = if (Prefs.japanese(this)) 1 else 0
+        val showDelay = Prefs.showDelay(this)
+        var prevLine = ""
 
-            while (running) {
-                val job = try {
-                    finals.pollFirst(40, TimeUnit.MILLISECONDS) ?: partial.getAndSet(null)
-                } catch (e: InterruptedException) { break } ?: continue
-                if (!job.final && job.id <= lastFinalId) continue
+        while (running) {
+            val job = try {
+                finals.pollFirst(40, TimeUnit.MILLISECONDS) ?: partial.getAndSet(null)
+            } catch (e: InterruptedException) { break } ?: continue
+            if (!job.final && job.phrase <= lastFinalPhrase) continue
 
-                busy.set(true)
-                val t0 = SystemClock.elapsedRealtime()
-                val audioCtx = minOf(1500, (job.audio.size * 50 / SAMPLE_RATE) + 64)
-                val raw = Native.whisperRun(
-                    whisper, job.audio, THREADS,
+            val seq = Engine.seq.incrementAndGet()
+            val t0 = SystemClock.elapsedRealtime()
+            val audioCtx = minOf(1500, (job.audio.size * 50 / SAMPLE_RATE) + 48)
+            val raw = synchronized(Engine.runLock) {
+                currentIsPreview = !job.final
+                currentSeq.set(seq)
+                val r = Native.whisperRun(
+                    Engine.whisper, job.audio, THREADS,
                     if (accurate && job.final) 3 else 1,
-                    mode, audioCtx, if (mode == 0) prevLine.takeLast(120) else ""
+                    mode, audioCtx, if (mode == 0) prevLine.takeLast(80) else "", seq
                 )
-                busy.set(false)
-                if (!running) break
-                val text = cleanUp(raw)
-                val now = SystemClock.elapsedRealtime()
-                Log.i(TAG, "${if (job.final) "FINAL" else "live "} ${job.audio.size / 16} ms audio, " +
-                           "${now - t0} ms compute: $text")
-
-                if (job.final) {
-                    lastFinalId = job.id
-                    if (text.isNotEmpty() && !text.equals(prevLine, ignoreCase = true)) {
-                        prevLine = text
-                        overlay.commit(text, if (showDelay) now - job.endedAt else -1)
-                    } else overlay.clearLive()
-                } else if (job.id > lastFinalId && text.isNotEmpty()) {
-                    overlay.live(text)
-                }
+                currentSeq.set(-1)
+                r
             }
-        }, "speech-engine").apply { priority = Thread.MAX_PRIORITY; start() }
+            if (!running) break
+            val text = cleanUp(raw)
+            val now = SystemClock.elapsedRealtime()
+            Log.i(TAG, "${if (job.final) "FINAL" else "live "} ${job.audio.size / 16} ms audio, " +
+                       "${now - t0} ms compute: $text")
+
+            if (job.final) {
+                lastFinalPhrase = job.phrase
+                if (text.isNotEmpty() && !text.equals(prevLine, ignoreCase = true)) {
+                    prevLine = text
+                    overlay?.commit(text, if (showDelay) now - job.endedAt else -1, now - t0)
+                } else overlay?.clearLive()
+            } else if (job.phrase > lastFinalPhrase && text.isNotEmpty()) {
+                overlay?.live(text)
+            }
+        }
     }
 
     // ------------------------------------------------------------------ capture
@@ -167,49 +174,53 @@ class CaptionService : Service() {
             } else {
                 b.setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
             }
-            b.build()
+            b.build().also {
+                if (it.state != AudioRecord.STATE_INITIALIZED) { it.release(); throw IllegalStateException("init") }
+            }
         } catch (e: Exception) {
-            overlay.status("Audio capture not available")
+            overlay?.status("Audio capture not available. Stop and start again.")
             main.postDelayed({ stopSelf() }, 3000)
             return false
         }
         recorder = rec
-
-        captureThread = Thread({ captureLoop(rec) }, "audio-capture").apply {
+        captureThread = Thread({ captureLoop(rec, source) }, "audio-capture").apply {
             priority = Thread.MAX_PRIORITY; start()
         }
         return true
     }
 
-    private fun captureLoop(rec: AudioRecord) {
-        rec.startRecording()
+    private fun captureLoop(rec: AudioRecord, source: Source) {
+        runCatching { rec.startRecording() }
         val pcm = ShortArray(BLOCK)
         val preRoll = ArrayDeque<FloatArray>()
         val phrase = ArrayList<FloatArray>()
         var speaking = false
         var silentBlocks = 0
-        var nextId = 0
+        var phraseId = 0
         var lastPartialBlocks = 0
+        val startedAt = SystemClock.elapsedRealtime()
+        var heardSound = false
+        var hinted = false
 
         fun snapshot(blocks: List<FloatArray>): FloatArray {
-            val total = blocks.size * BLOCK
-            val out = FloatArray(maxOf(total, MIN_SAMPLES))   // Whisper needs ≥ 1 s; pad with silence
+            val out = FloatArray(maxOf(blocks.size * BLOCK, MIN_SAMPLES))   // Whisper needs ≥ 1 s
             var pos = 0
             for (b in blocks) { System.arraycopy(b, 0, out, pos, BLOCK); pos += BLOCK }
             return out
         }
 
         fun finish(now: Long) {
-            // Drop the trailing silence (keep one block for natural word endings).
             val keep = (phrase.size - silentBlocks + 1).coerceIn(1, phrase.size)
             val blocks = phrase.subList(0, keep)
             if (blocks.size >= MIN_SPEECH_BLOCKS) {
-                // Stay real-time: if Whisper falls behind, drop the oldest waiting line.
-                while (finals.size >= 2) finals.pollFirst()
-                finals.offerLast(Job(nextId, snapshot(blocks), true, now - silentBlocks * BLOCK_MS))
+                while (finals.size >= 2) finals.pollFirst()      // stay real-time
+                finals.offerLast(Job(phraseId, snapshot(blocks), true, now - silentBlocks * BLOCK_MS))
                 partial.set(null)
+                // A finished line is waiting: cancel the live preview so the final goes first.
+                val s = currentSeq.get()
+                if (s >= 0 && currentIsPreview) Native.abortRun(s)
             }
-            nextId++
+            phraseId++
             phrase.clear(); speaking = false; silentBlocks = 0; lastPartialBlocks = 0
         }
 
@@ -220,36 +231,45 @@ class CaptionService : Service() {
                 if (n <= 0) break
                 read += n
             }
-            if (read < BLOCK) continue
-            val block = FloatArray(BLOCK) { pcm[it] / 32768f }
-            val prob = Native.vadProb(vad, block)
-            val now = SystemClock.elapsedRealtime()
+            if (!running) break
+            if (read < BLOCK) { SystemClock.sleep(20); continue }
 
+            var peak = 0
+            val block = FloatArray(BLOCK) {
+                val v = pcm[it].toInt()
+                if (abs(v) > peak) peak = abs(v)
+                v / 32768f
+            }
+            val now = SystemClock.elapsedRealtime()
+            if (peak > 30) heardSound = true
+            if (!heardSound && !hinted && now - startedAt > 9000) {
+                hinted = true
+                overlay?.status(
+                    if (source == Source.SYSTEM) "No sound reaching JP Subs. Stop, start again and pick “Entire screen”."
+                    else "The microphone hears nothing. Turn the video volume up."
+                )
+            }
+
+            val prob = Native.vadProb(Engine.vad, block)
             if (!speaking) {
                 preRoll.addLast(block)
                 while (preRoll.size > PREROLL_BLOCKS) preRoll.removeFirst()
-                if (prob >= START_PROB) {
-                    speaking = true
-                    phrase.addAll(preRoll); preRoll.clear()
-                }
+                if (prob >= START_PROB) { speaking = true; phrase.addAll(preRoll); preRoll.clear() }
                 continue
             }
 
             phrase.add(block)
             silentBlocks = if (prob < KEEP_PROB) silentBlocks + 1 else 0
-
             when {
                 silentBlocks >= END_SILENCE_BLOCKS -> finish(now)
                 phrase.size >= MAX_PHRASE_BLOCKS -> { silentBlocks = 0; finish(now) }
-                // Live preview: while the line is still going, re-translate what we have so far
-                // whenever ~1 s more speech arrived and the engine is free.
-                phrase.size - lastPartialBlocks >= PARTIAL_EVERY_BLOCKS && !busy.get() && finals.isEmpty() -> {
+                // Live preview every ~1 s of new speech, only when the engine is idle.
+                phrase.size - lastPartialBlocks >= PARTIAL_EVERY_BLOCKS && currentSeq.get() < 0 && finals.isEmpty() -> {
                     lastPartialBlocks = phrase.size
-                    partial.set(Job(nextId, snapshot(phrase), false, now))
+                    partial.set(Job(phraseId, snapshot(phrase), false, now))
                 }
             }
         }
-        runCatching { rec.stop() }
     }
 
     /** Remove Whisper's well-known "phantom" lines that appear on music, breathing or silence. */
@@ -289,27 +309,41 @@ class CaptionService : Service() {
         startForeground(NOTIF_ID, n, type)
     }
 
+    /**
+     * Clean shutdown, off the main thread: stop capture, cancel the Whisper run in progress,
+     * wait for both threads to really finish, then release. Models stay loaded (see Engine),
+     * and the next session waits for this to complete before it starts.
+     */
     override fun onDestroy() {
         running = false
-        isRunning = false
-        runCatching { captureThread?.join(500) }
-        runCatching { recorder?.release() }
-        runCatching { projection?.stop() }
-        engineThread?.interrupt()
-        runCatching { engineThread?.join(4000) }
-        if (whisper != 0L) Native.whisperFree(whisper)
-        if (vad != 0L) Native.vadFree(vad)
-        whisper = 0L; vad = 0L
-        if (::overlay.isInitialized) overlay.remove()
+        overlay?.remove(); overlay = null
+        val rec = recorder; recorder = null
+        val proj = projection; projection = null
+        val cap = captureThread; val eng = engineThread
+        captureThread = null; engineThread = null
+        runCatching { rec?.stop() }                          // unblocks a waiting read()
+        currentSeq.get().let { if (it >= 0) Native.abortRun(it) }
+        state = State.IDLE
+        shutdownThread = Thread({
+            eng?.interrupt()
+            runCatching { cap?.join(3000) }
+            runCatching { eng?.join(5000) }
+            runCatching { rec?.release() }
+            runCatching { proj?.stop() }
+        }, "jpsubs-shutdown").apply { start() }
         super.onDestroy()
     }
+
+    enum class State { IDLE, RUNNING }
 
     companion object {
         const val ACTION_STOP = "com.jpsubs.app.STOP"
         const val EXTRA_CODE = "code"
         const val EXTRA_DATA = "data"
         const val EXTRA_SOURCE = "source"
-        @Volatile var isRunning = false
+        @Volatile var state = State.IDLE
+        val isRunning get() = state == State.RUNNING
+        @Volatile private var shutdownThread: Thread? = null
 
         private const val TAG = "JpSubs"
         private const val CHANNEL = "captions"

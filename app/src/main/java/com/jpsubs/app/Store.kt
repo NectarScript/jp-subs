@@ -37,7 +37,7 @@ object Prefs {
  * Native code needs real files, so they are copied out of the APK once.
  */
 object Models {
-    const val WHISPER = "ggml-small-q5_1.bin"
+    const val WHISPER = "ggml-small-q8_0.bin"
     const val VAD = "ggml-silero-v5.1.2.bin"
 
     fun file(c: Context, name: String) = File(c.filesDir, name)
@@ -52,6 +52,9 @@ object Models {
 
     /** Copy models out of the app package. Blocking; ~2–4 s the first time only. */
     fun install(c: Context) {
+        // Remove models from older versions of the app.
+        c.filesDir.listFiles()?.filter { it.name.startsWith("ggml-") && it.name !in listOf(WHISPER, VAD) }
+            ?.forEach { it.delete() }
         for (name in listOf(VAD, WHISPER)) {
             val target = file(c, name)
             if (target.exists() && target.length() == assetSize(c, name)) continue

@@ -3,8 +3,10 @@
 //  - Silero VAD: tells, every 32 ms, how likely it is that someone is speaking.
 
 #include <jni.h>
+#include <atomic>
 #include <string>
 #include "whisper.h"
+#include "ggml-backend.h"
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -16,7 +18,32 @@
 
 static void quiet_log(enum ggml_log_level, const char *, void *) {}
 
+// Each Whisper run gets a sequence number from Kotlin. abortRun(seq) cancels that run only,
+// so a late cancel can never hit the next (final) line by mistake.
+static std::atomic<int> g_run_seq{-1};
+static std::atomic<int> g_abort_seq{-2};
+static bool abort_cb(void *) {
+    return g_abort_seq.load(std::memory_order_relaxed) == g_run_seq.load(std::memory_order_relaxed);
+}
+
 extern "C" {
+
+// Load the fastest CPU backend this phone supports (from the app's native library folder).
+JNIEXPORT void JNICALL
+Java_com_jpsubs_app_Native_loadBackends(JNIEnv *env, jclass, jstring libDir) {
+    static bool done = false;
+    if (done) return;
+    whisper_log_set(quiet_log, nullptr);
+    const char *dir = env->GetStringUTFChars(libDir, nullptr);
+    ggml_backend_load_all_from_path(dir);
+    env->ReleaseStringUTFChars(libDir, dir);
+    for (size_t i = 0; i < ggml_backend_reg_count(); i++)
+        LOGI("backend: %s\n", ggml_backend_reg_name(ggml_backend_reg_get(i)));
+    done = true;
+}
+
+JNIEXPORT void JNICALL
+Java_com_jpsubs_app_Native_abortRun(JNIEnv *, jclass, jint seq) { g_abort_seq.store(seq); }
 
 // ---------------------------------------------------------------- Whisper
 
@@ -44,7 +71,7 @@ Java_com_jpsubs_app_Native_whisperFree(JNIEnv *, jclass, jlong ctxPtr) {
 JNIEXPORT jstring JNICALL
 Java_com_jpsubs_app_Native_whisperRun(JNIEnv *env, jclass, jlong ctxPtr, jfloatArray samples,
                                      jint threads, jint beamSize, jint mode, jint audioCtx,
-                                     jstring prompt) {
+                                     jstring prompt, jint seq) {
     auto *ctx = reinterpret_cast<whisper_context *>(ctxPtr);
     if (!ctx) return env->NewStringUTF("");
 
@@ -65,7 +92,10 @@ Java_com_jpsubs_app_Native_whisperRun(JNIEnv *env, jclass, jlong ctxPtr, jfloatA
     p.temperature_inc  = 0.0f;     // never re-decode at higher temperature: that caused long stalls
     p.no_speech_thold  = 0.6f;
     p.audio_ctx        = audioCtx;
-    p.max_tokens       = 64;       // a subtitle line never needs more
+    p.max_tokens       = 48;       // a subtitle line never needs more
+    g_run_seq.store(seq);
+    p.abort_callback = abort_cb;
+    p.abort_callback_user_data = nullptr;
     if (beamSize > 1) p.beam_search.beam_size = beamSize;
     else p.greedy.best_of = 1;
 

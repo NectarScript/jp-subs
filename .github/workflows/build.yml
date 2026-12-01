@@ -20,14 +20,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: app/src/main/assets
-          key: models-small-q5_1-silero-v5.1.2
+          key: models-small-q8_0-silero-v5.1.2
 
       - name: Get speech models (bundled in the app, so it needs no internet)
         run: |
           mkdir -p app/src/main/assets
           cd app/src/main/assets
-          [ -s ggml-small-q5_1.bin ] || curl -fL --retry 3 -o ggml-small-q5_1.bin \
-            https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+          [ -s ggml-small-q8_0.bin ] || curl -fL --retry 3 -o ggml-small-q8_0.bin \
+            https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q8_0.bin
           [ -s ggml-silero-v5.1.2.bin ] || curl -fL --retry 3 -o ggml-silero-v5.1.2.bin \
             https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
           ls -la
@@ -49,6 +49,7 @@ jobs:
         run: |
           cp app/build/outputs/apk/release/app-release.apk JpSubs.apk
           ls -la JpSubs.apk
+          unzip -l JpSubs.apk | grep -E "\.so|\.bin"
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest JpSubs.apk --title "JP Subs (latest build)" \
             --notes "Install JpSubs.apk on your Android phone. Built from ${GITHUB_SHA::7}."

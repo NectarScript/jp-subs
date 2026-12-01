@@ -138,7 +138,7 @@ class SubtitleOverlay(private val ctx: Context) {
     }
 
     /** A finished subtitle line. Keeps the last two. delayMs < 0 hides the delay readout. */
-    fun commit(text: String, delayMs: Long) = main.post {
+    fun commit(text: String, delayMs: Long, computeMs: Long) = main.post {
         if (card == null) return@post
         finals.addLast(text)
         while (finals.size > 2) finals.removeFirst()
@@ -147,7 +147,7 @@ class SubtitleOverlay(private val ctx: Context) {
         finalView.visibility = View.VISIBLE
         liveView.visibility = View.GONE
         if (delayMs >= 0) {
-            metaView.text = "%.1f s after speech".format(delayMs / 1000f)
+            metaView.text = "%.1f s after speech · %.1f s processing".format(delayMs / 1000f, computeMs / 1000f)
             metaView.visibility = View.VISIBLE
         } else metaView.visibility = View.GONE
         reveal(6500)

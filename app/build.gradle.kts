@@ -11,8 +11,8 @@ android {
         applicationId = "com.jpsubs.app"
         minSdk = 29          // Android 10+: needed for capturing other apps' audio
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "2.1"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake { arguments += listOf("-DCMAKE_BUILD_TYPE=Release") } }
     }
@@ -34,6 +34,8 @@ android {
 
     // Models are copied out of the APK with openFd(), which needs them stored uncompressed.
     androidResources { noCompress += listOf("bin") }
+    // Unpack native libraries on install so the engine can pick the best CPU variant from that folder.
+    packaging { jniLibs { useLegacyPackaging = true } }
 
     buildFeatures { compose = true }
     composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
