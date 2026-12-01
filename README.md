@@ -14,8 +14,8 @@ Typical delay: about 1–3 seconds after a line is spoken.
 ## Get the app (no computer setup needed)
 
 1. Create a free GitHub account, make a new repository, and upload all these files (keep the folder structure, including `.github/workflows`).
-2. Open the **Actions** tab. The "Build APK" job runs automatically (about 10–15 min).
-3. When it shows a green tick, open the run and download **JpSubs-apk** under *Artifacts* (a zip with the `.apk` inside).
+2. Open the **Actions** tab. The "Build APK" job runs automatically (about 5–10 min).
+3. When it shows a green tick, open **Releases → latest** and download **JpSubs.apk** on your phone.
 4. On the phone, open the `.apk` and allow "Install unknown apps" for your browser/files app when asked.
 
 ## First run
