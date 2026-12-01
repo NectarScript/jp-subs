@@ -14,7 +14,23 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Get whisper.cpp (speech engine)
-        run: git clone --depth 1 --branch v1.7.5 https://github.com/ggml-org/whisper.cpp.git app/src/main/cpp/whisper.cpp
+        run: git clone --depth 1 --branch v1.8.7 https://github.com/ggml-org/whisper.cpp.git app/src/main/cpp/whisper.cpp
+
+      - name: Cache speech models
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets
+          key: models-small-q5_1-silero-v5.1.2
+
+      - name: Get speech models (bundled in the app, so it needs no internet)
+        run: |
+          mkdir -p app/src/main/assets
+          cd app/src/main/assets
+          [ -s ggml-small-q5_1.bin ] || curl -fL --retry 3 -o ggml-small-q5_1.bin \
+            https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+          [ -s ggml-silero-v5.1.2.bin ] || curl -fL --retry 3 -o ggml-silero-v5.1.2.bin \
+            https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin
+          ls -la
 
       - uses: actions/setup-java@v4
         with:
@@ -28,16 +44,11 @@ jobs:
       - name: Build
         run: gradle :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: JpSubs-apk
-          path: app/build/outputs/apk/release/*.apk
-
       - name: Publish download link (Releases page)
         if: github.ref == 'refs/heads/main'
         run: |
           cp app/build/outputs/apk/release/app-release.apk JpSubs.apk
+          ls -la JpSubs.apk
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest JpSubs.apk --title "JP Subs (latest build)" \
             --notes "Install JpSubs.apk on your Android phone. Built from ${GITHUB_SHA::7}."

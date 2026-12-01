@@ -4,12 +4,12 @@ Free, open-source Android app that shows **live English subtitles for Japanese a
 
 ## How it works
 
-1. Captures the sound other apps are playing (Android 10+ playback capture – the microphone is never used).
-2. Splits it into spoken phrases using pauses in the audio.
-3. Runs OpenAI's open **Whisper** model on the phone (via [whisper.cpp](https://github.com/ggml-org/whisper.cpp)), which turns Japanese speech directly into English text.
-4. Shows the text in a floating, draggable subtitle box on top of whatever is playing.
+1. Captures the sound other apps are playing (Android 10+ playback capture), or the microphone. No screen image is ever taken.
+2. A Silero voice detector finds where each spoken line starts and ends (ignores music, sound effects, breathing).
+3. OpenAI's open **Whisper** model (small) runs on the phone via [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and turns Japanese speech directly into English. A live preview appears while the line is still being spoken; the final line lands ~0.3 s after the speaker stops plus processing time.
+4. Subtitles float in a frosted-glass card over any app.
 
-Typical delay: about 1–3 seconds after a line is spoken.
+The models are bundled in the APK and the app has **no internet permission**.
 
 ## Get the app (no computer setup needed)
 
@@ -20,16 +20,17 @@ Typical delay: about 1–3 seconds after a line is spoken.
 
 ## First run
 
-1. Pick a model and tap **Download** (once). *Small* is fast; *Medium* is more accurate but slower.
-2. Tap **Start subtitles**, allow "Display over other apps", audio and notifications.
-3. When Android asks to share your screen, choose **Entire screen** (only the sound is used).
-4. Open your video. Drag the subtitle box to move it. Stop from the notification.
+1. Open the app and wait a few seconds while the speech model unpacks (first launch only).
+2. Choose **Phone audio** (best, works with earphones) or **Microphone** (no sharing prompt, play out loud).
+3. Tap the big button and allow "Display over other apps", audio and notifications.
+4. For Phone audio, Android shows a sharing prompt: choose **Entire screen** (only the sound is used).
+5. Open your video. Drag the subtitle card to move it. Stop from the notification or the app.
 
 ## Tuning
 
-- **Accuracy mode** – beam search; better wording, more battery and delay.
-- **Faster processing** – shrinks Whisper's audio window; less delay, slightly lower accuracy. Useful with Medium.
+- **Accuracy boost** – beam search on final lines; slightly better wording, a bit more battery.
 - **Show Japanese text** – transcript instead of translation (handy for learning).
+- **Show delay** – shows how long after speech each line appeared.
 
 ## Limits
 

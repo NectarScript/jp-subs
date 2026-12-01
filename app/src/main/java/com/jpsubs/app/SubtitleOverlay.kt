@@ -12,14 +12,25 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 
-/** Floating subtitle box drawn on top of every app. Drag it up or down to move it. */
+/**
+ * Frosted-glass subtitle card floating above every app.
+ *  - white line(s): final subtitles
+ *  - soft italic line: live preview while the person is still talking
+ * Drag it up/down to move it; the position is remembered.
+ */
 class SubtitleOverlay(private val ctx: Context) {
     private val wm = ctx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val main = Handler(Looper.getMainLooper())
-    private val lines = ArrayDeque<String>()
-    private var view: TextView? = null
+    private val dp = ctx.resources.displayMetrics.density
+    private val finals = ArrayDeque<String>()
+    private var card: LinearLayout? = null
+    private lateinit var finalView: TextView
+    private lateinit var liveView: TextView
+    private lateinit var metaView: TextView
+
     private val params = WindowManager.LayoutParams(
         WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.WRAP_CONTENT,
@@ -30,71 +41,121 @@ class SubtitleOverlay(private val ctx: Context) {
         PixelFormat.TRANSLUCENT
     ).apply {
         gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-        y = Settings.overlayY(ctx)
+        y = Prefs.overlayY(ctx)
     }
-    private val hideRunnable = Runnable {
-        lines.clear()
-        view?.visibility = View.GONE
+
+    private val hide = Runnable {
+        finals.clear()
+        card?.animate()?.alpha(0f)?.setDuration(250)?.withEndAction { card?.visibility = View.GONE }?.start()
     }
 
     @SuppressLint("ClickableViewAccessibility")
     fun show() = main.post {
-        if (view != null) return@post
-        val dp = ctx.resources.displayMetrics.density
-        val tv = TextView(ctx).apply {
-            setTextColor(0xFFFFFFFF.toInt())
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, Settings.textSize(ctx).toFloat())
-            typeface = Typeface.DEFAULT_BOLD
+        if (card != null) return@post
+        val size = Prefs.textSize(ctx)
+        fun tv(sizeSp: Float, color: Int, style: Int) = TextView(ctx).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+            setTextColor(color)
+            typeface = Typeface.create("sans-serif-medium", style)
             gravity = Gravity.CENTER
-            setShadowLayer(4f, 0f, 0f, 0xFF000000.toInt())
-            setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
-            maxWidth = (ctx.resources.displayMetrics.widthPixels * 0.92).toInt()
-            background = GradientDrawable().apply {
-                setColor(0xAA000000.toInt())
-                cornerRadius = 12 * dp
-            }
-            visibility = View.GONE
+            setShadowLayer(6f, 0f, 1f, 0xCC000000.toInt())
+            setLineSpacing(2 * dp, 1f)
         }
-        // Drag vertically to reposition; position is remembered.
+        finalView = tv(size, 0xFFFFFFFF.toInt(), Typeface.NORMAL)
+        liveView = tv(size * 0.92f, 0xCCE9E4FF.toInt(), Typeface.ITALIC).apply { visibility = View.GONE }
+        metaView = tv(10f, 0x99FFFFFF.toInt(), Typeface.NORMAL).apply { visibility = View.GONE }
+
+        val c = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (10 * dp).toInt())
+            minimumWidth = (120 * dp).toInt()
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xB3221B3A.toInt(), 0xB30F0C1D.toInt())
+            ).apply {
+                cornerRadius = 22 * dp
+                setStroke((1 * dp).toInt().coerceAtLeast(1), 0x40FFFFFF)
+            }
+            addView(finalView); addView(liveView); addView(metaView)
+            visibility = View.GONE
+            alpha = 0f
+        }
+        val maxW = (ctx.resources.displayMetrics.widthPixels * 0.9).toInt()
+        finalView.maxWidth = maxW; liveView.maxWidth = maxW
+
         var startY = 0f
         var startParamY = 0
-        tv.setOnTouchListener { v, e ->
+        c.setOnTouchListener { v, e ->
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> { startY = e.rawY; startParamY = params.y; true }
                 MotionEvent.ACTION_MOVE -> {
                     params.y = (startParamY - (e.rawY - startY)).toInt().coerceAtLeast(0)
                     wm.updateViewLayout(v, params); true
                 }
-                MotionEvent.ACTION_UP -> { Settings.setOverlayY(ctx, params.y); true }
+                MotionEvent.ACTION_UP -> { Prefs.setOverlayY(ctx, params.y); true }
                 else -> false
             }
         }
-        wm.addView(tv, params)
-        view = tv
+        wm.addView(c, params)
+        card = c
     }
 
-    /** Show a status message (e.g. "Loading model…"). */
+    private fun reveal(timeoutMs: Long) {
+        val c = card ?: return
+        c.animate().cancel()
+        if (c.visibility != View.VISIBLE) { c.visibility = View.VISIBLE }
+        c.animate().alpha(1f).setDuration(150).start()
+        main.removeCallbacks(hide)
+        main.postDelayed(hide, timeoutMs)
+    }
+
+    /** Small status text such as "Listening". */
     fun status(text: String) = main.post {
-        view?.let { it.text = text; it.visibility = View.VISIBLE }
-        main.removeCallbacks(hideRunnable)
-        main.postDelayed(hideRunnable, 4000)
+        if (card == null) return@post
+        finals.clear()
+        finalView.text = text
+        finalView.alpha = 0.85f
+        finalView.visibility = View.VISIBLE
+        liveView.visibility = View.GONE
+        metaView.visibility = View.GONE
+        reveal(2500)
     }
 
-    /** Add a new subtitle line; keeps the last two lines visible. */
-    fun add(text: String) = main.post {
-        val v = view ?: return@post
-        if (lines.lastOrNull() == text) return@post
-        lines.addLast(text)
-        while (lines.size > 2) lines.removeFirst()
-        v.text = lines.joinToString("\n")
-        v.visibility = View.VISIBLE
-        main.removeCallbacks(hideRunnable)
-        main.postDelayed(hideRunnable, 7000)
+    /** Live preview of the line currently being spoken. */
+    fun live(text: String) = main.post {
+        if (card == null) return@post
+        liveView.text = text
+        liveView.visibility = View.VISIBLE
+        if (finals.isEmpty()) finalView.visibility = View.GONE
+        reveal(6000)
+    }
+
+    fun clearLive() = main.post {
+        if (card == null) return@post
+        liveView.visibility = View.GONE
+        if (finals.isEmpty()) main.post(hide)
+    }
+
+    /** A finished subtitle line. Keeps the last two. delayMs < 0 hides the delay readout. */
+    fun commit(text: String, delayMs: Long) = main.post {
+        if (card == null) return@post
+        finals.addLast(text)
+        while (finals.size > 2) finals.removeFirst()
+        finalView.text = finals.joinToString("\n")
+        finalView.alpha = 1f
+        finalView.visibility = View.VISIBLE
+        liveView.visibility = View.GONE
+        if (delayMs >= 0) {
+            metaView.text = "%.1f s after speech".format(delayMs / 1000f)
+            metaView.visibility = View.VISIBLE
+        } else metaView.visibility = View.GONE
+        reveal(6500)
     }
 
     fun remove() = main.post {
-        main.removeCallbacks(hideRunnable)
-        view?.let { runCatching { wm.removeView(it) } }
-        view = null
+        main.removeCallbacks(hide)
+        card?.let { runCatching { wm.removeView(it) } }
+        card = null
     }
 }

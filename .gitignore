@@ -5,3 +5,4 @@ local.properties
 *.iml
 .cxx/
 app/src/main/cpp/whisper.cpp/
+app/src/main/assets/*.bin
