@@ -89,6 +89,7 @@ private fun HomeScreen() {
     var modelsReady by remember { mutableStateOf(Models.ready(ctx)) }
     var source by remember { mutableStateOf(Prefs.source(ctx)) }
     var accurate by remember { mutableStateOf(Prefs.accurate(ctx)) }
+    var quality by remember { mutableStateOf(Prefs.quality(ctx)) }
     var japanese by remember { mutableStateOf(Prefs.japanese(ctx)) }
     var showDelay by remember { mutableStateOf(Prefs.showDelay(ctx)) }
     var textSize by remember { mutableFloatStateOf(Prefs.textSize(ctx)) }
@@ -215,6 +216,19 @@ private fun HomeScreen() {
             Spacer(Modifier.height(14.dp))
             GlassCard {
                 SectionTitle("Subtitles")
+                Segmented(listOf("Accurate", "Fastest"), if (quality == Quality.ACCURATE) 0 else 1, enabled = !running) {
+                    quality = if (it == 0) Quality.ACCURATE else Quality.FAST
+                    Prefs.setQuality(ctx, quality)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    if (quality == Quality.ACCURATE)
+                        "Larger AI model: much better translations, about 1–2 s more delay. Takes a few seconds to load."
+                    else
+                        "Smaller AI model: subtitles in about a second, but more mistakes.",
+                    color = Palette.SubText, fontSize = 12.5.sp, lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(14.dp))
                 SubtitlePreview(textSize)
                 Spacer(Modifier.height(12.dp))
                 Text("Text size", color = Palette.Text, fontSize = 15.sp, fontWeight = FontWeight.Medium)

@@ -1,5 +1,7 @@
 package com.jpsubs.app
 
+import android.content.res.AssetManager
+
 /** Native speech engine (whisper.cpp + Silero voice detector). */
 object Native {
     init { System.loadLibrary("jpsubs") }
@@ -10,10 +12,12 @@ object Native {
     @JvmStatic external fun abortRun(seq: Int)
 
     @JvmStatic external fun whisperInit(modelPath: String): Long
+    /** Loads a Whisper model directly from the app package (no copy on disk). */
+    @JvmStatic external fun whisperInitAsset(assets: AssetManager, name: String): Long
     @JvmStatic external fun whisperFree(ctx: Long)
     @JvmStatic external fun whisperRun(
         ctx: Long, samples: FloatArray, threads: Int, beamSize: Int,
-        mode: Int, audioCtx: Int, prompt: String, seq: Int
+        mode: Int, audioCtx: Int, prompt: String, seq: Int, maxTokens: Int
     ): String
 
     @JvmStatic external fun vadInit(modelPath: String): Long

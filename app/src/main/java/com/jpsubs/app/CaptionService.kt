@@ -97,7 +97,9 @@ class CaptionService : Service() {
 
     // ------------------------------------------------------------------ engine
     private fun runEngine(source: Source) {
-        if (!Engine.ensureLoaded(this)) {
+        val quality = Prefs.quality(this)
+        if (quality == Quality.ACCURATE && Engine.loadedQuality != quality) overlay?.status("Loading accurate model…")
+        if (!Engine.ensureLoaded(this, quality)) {
             overlay?.status("Could not load the speech model")
             main.postDelayed({ stopSelf() }, 3000)
             return
@@ -111,6 +113,7 @@ class CaptionService : Service() {
         val mode = if (Prefs.japanese(this)) 1 else 0
         val showDelay = Prefs.showDelay(this)
         var prevLine = ""
+        val audioMargin = if (quality == Quality.ACCURATE) 128 else 160
 
         while (running) {
             val job = try {
@@ -120,14 +123,18 @@ class CaptionService : Service() {
 
             val seq = Engine.seq.incrementAndGet()
             val t0 = SystemClock.elapsedRealtime()
-            val audioCtx = minOf(1500, (job.audio.size * 50 / SAMPLE_RATE) + 48)
+            // Encoder window: the line's length plus a margin (too tight a window hurts accuracy).
+            val audioCtx = minOf(1500, (job.audio.size * 50 / SAMPLE_RATE) + audioMargin)
+            // Roughly 6 tokens per second of speech is plenty; a cap stops repeat loops.
+            val maxTokens = (8 + job.audio.size * 6 / SAMPLE_RATE).coerceIn(12, 64)
             val raw = synchronized(Engine.runLock) {
                 currentIsPreview = !job.final
                 currentSeq.set(seq)
                 val r = Native.whisperRun(
                     Engine.whisper, job.audio, THREADS,
                     if (accurate && job.final) 3 else 1,
-                    mode, audioCtx, if (mode == 0) prevLine.takeLast(80) else "", seq
+                    // No previous-line prompt: Whisper tends to copy it into the output and loop.
+                    mode, audioCtx, "", seq, maxTokens
                 )
                 currentSeq.set(-1)
                 r
@@ -272,9 +279,13 @@ class CaptionService : Service() {
         }
     }
 
-    /** Remove Whisper's well-known "phantom" lines that appear on music, breathing or silence. */
+    /**
+     * Remove Whisper's failure modes: phantom lines on music/breathing/silence,
+     * and repeat loops ("I do not know. I do not know. I do not know…").
+     */
     private fun cleanUp(raw: String): String {
-        val t = raw.trim().replace(Regex("\\s+"), " ")
+        var t = raw.trim().replace(Regex("\\s+"), " ")
+        t = collapseRepeats(t)
         if (t.isEmpty()) return ""
         val bare = t.lowercase().trim('.', '!', '?', ' ', '♪', '-', '…', ',')
         if (bare.isEmpty()) return ""
@@ -282,7 +293,24 @@ class CaptionService : Service() {
         if (t.startsWith("(") && t.endsWith(")")) return ""
         if (t.startsWith("[") && t.endsWith("]")) return ""
         if (t.startsWith("*") && t.endsWith("*")) return ""
+        // Still mostly the same few words over and over → unreliable, skip it.
+        val words = bare.split(' ').filter { it.isNotBlank() }
+        if (words.size >= 8 && words.toSet().size * 10 < words.size * 4) return ""
         return t
+    }
+
+    private fun collapseRepeats(text: String): String {
+        // 1) identical sentences in a row → keep one
+        val sentences = Regex("[^.!?。！？]+[.!?。！？]*").findAll(text).map { it.value.trim() }.filter { it.isNotEmpty() }.toList()
+        val kept = ArrayList<String>()
+        for (s in sentences) {
+            val key = s.lowercase().trim('.', '!', '?', ' ', ',')
+            if (kept.none { it.lowercase().trim('.', '!', '?', ' ', ',') == key }) kept.add(s)
+        }
+        var t = kept.joinToString(" ")
+        // 2) a phrase repeated back-to-back inside a sentence → keep one
+        t = REPEAT_PHRASE.replace(t) { it.groupValues[1] }
+        return t.trim()
     }
 
     // ------------------------------------------------------------------ notification
@@ -361,6 +389,8 @@ class CaptionService : Service() {
         private const val PARTIAL_EVERY_BLOCKS = 11          // live preview every ~1 s
         private const val START_PROB = 0.5f
         private const val KEEP_PROB = 0.35f
+
+        private val REPEAT_PHRASE = Regex("(\\b.{4,}?)(?:[\\s,.]+\\1\\b)+", RegexOption.IGNORE_CASE)
 
         private val HALLUCINATIONS = listOf(
             "thank you for watching", "thanks for watching", "thank you very much for watching",

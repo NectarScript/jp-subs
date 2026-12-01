@@ -6,12 +6,21 @@ import java.io.File
 /** Where the speech audio comes from. */
 enum class Source { SYSTEM, MIC }
 
+/** Which Whisper model to use. Both ship inside the app. */
+enum class Quality(val asset: String) {
+    FAST("ggml-small-q8_0.bin"),        // ~0.7 s per line on a Snapdragon 8 Gen 2
+    ACCURATE("ggml-medium-q8_0.bin")    // ~2–3x slower, clearly better Japanese → English
+}
+
 /** User settings. */
 object Prefs {
     private fun p(c: Context) = c.getSharedPreferences("settings", Context.MODE_PRIVATE)
 
     fun source(c: Context) = runCatching { Source.valueOf(p(c).getString("source", "SYSTEM")!!) }.getOrDefault(Source.SYSTEM)
     fun setSource(c: Context, v: Source) = p(c).edit().putString("source", v.name).apply()
+
+    fun quality(c: Context) = runCatching { Quality.valueOf(p(c).getString("quality", "ACCURATE")!!) }.getOrDefault(Quality.ACCURATE)
+    fun setQuality(c: Context, v: Quality) = p(c).edit().putString("quality", v.name).apply()
 
     fun accurate(c: Context) = p(c).getBoolean("accurate", false)
     fun setAccurate(c: Context, v: Boolean) = p(c).edit().putBoolean("accurate", v).apply()
@@ -33,34 +42,29 @@ object Prefs {
 }
 
 /**
- * The speech models ship inside the app (no internet permission at all).
- * Native code needs real files, so they are copied out of the APK once.
+ * Whisper models are read straight from the APK. Only the tiny voice-detector model is
+ * copied to app storage (its loader needs a real file).
  */
 object Models {
-    const val WHISPER = "ggml-small-q8_0.bin"
     const val VAD = "ggml-silero-v5.1.2.bin"
 
     fun file(c: Context, name: String) = File(c.filesDir, name)
 
-    fun ready(c: Context) = listOf(WHISPER, VAD).all { name ->
-        val f = file(c, name)
-        f.exists() && f.length() == assetSize(c, name)
+    fun ready(c: Context): Boolean {
+        val f = file(c, VAD)
+        return f.exists() && f.length() == assetSize(c, VAD)
     }
 
     private fun assetSize(c: Context, name: String): Long =
         runCatching { c.assets.openFd(name).use { it.length } }.getOrDefault(-1L)
 
-    /** Copy models out of the app package. Blocking; ~2–4 s the first time only. */
     fun install(c: Context) {
-        // Remove models from older versions of the app.
-        c.filesDir.listFiles()?.filter { it.name.startsWith("ggml-") && it.name !in listOf(WHISPER, VAD) }
-            ?.forEach { it.delete() }
-        for (name in listOf(VAD, WHISPER)) {
-            val target = file(c, name)
-            if (target.exists() && target.length() == assetSize(c, name)) continue
-            val tmp = File(target.path + ".tmp")
-            c.assets.open(name).use { input -> tmp.outputStream().use { input.copyTo(it, 1 shl 20) } }
-            tmp.renameTo(target)
-        }
+        // Remove model copies left by older versions (they used ~200 MB+ of storage).
+        c.filesDir.listFiles()?.filter { it.name.startsWith("ggml-") && it.name != VAD }?.forEach { it.delete() }
+        if (ready(c)) return
+        val target = file(c, VAD)
+        val tmp = File(target.path + ".tmp")
+        c.assets.open(VAD).use { input -> tmp.outputStream().use { input.copyTo(it) } }
+        tmp.renameTo(target)
     }
 }

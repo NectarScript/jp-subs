@@ -9,6 +9,8 @@
 #include "ggml-backend.h"
 
 #ifdef __ANDROID__
+#include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
 #include <android/log.h>
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "JpSubsNative", __VA_ARGS__)
 #else
@@ -60,6 +62,40 @@ Java_com_jpsubs_app_Native_whisperInit(JNIEnv *env, jclass, jstring modelPath) {
     return reinterpret_cast<jlong>(ctx);
 }
 
+#ifdef __ANDROID__
+// Read the model straight out of the APK (stored uncompressed) – no copy on disk needed.
+static size_t asset_read(void *ctx, void *out, size_t n) {
+    auto *a = static_cast<AAsset *>(ctx);
+    size_t done = 0;
+    while (done < n) {
+        int r = AAsset_read(a, static_cast<char *>(out) + done, n - done);
+        if (r <= 0) break;
+        done += (size_t) r;
+    }
+    return done;
+}
+static bool asset_eof(void *ctx) { return AAsset_getRemainingLength64(static_cast<AAsset *>(ctx)) <= 0; }
+static void asset_close(void *ctx) { AAsset_close(static_cast<AAsset *>(ctx)); }
+
+JNIEXPORT jlong JNICALL
+Java_com_jpsubs_app_Native_whisperInitAsset(JNIEnv *env, jclass, jobject jam, jstring jname) {
+    whisper_log_set(quiet_log, nullptr);
+    AAssetManager *am = AAssetManager_fromJava(env, jam);
+    const char *name = env->GetStringUTFChars(jname, nullptr);
+    AAsset *a = AAssetManager_open(am, name, AASSET_MODE_STREAMING);
+    env->ReleaseStringUTFChars(jname, name);
+    if (!a) return 0;
+    whisper_model_loader l{};
+    l.context = a; l.read = asset_read; l.eof = asset_eof; l.close = asset_close;
+    whisper_context_params cp = whisper_context_default_params();
+    cp.use_gpu = false;
+    cp.flash_attn = true;
+    whisper_context *ctx = whisper_init_with_params(&l, cp);   // closes the asset itself
+    LOGI("whisper loaded from asset: %p\n", (void *) ctx);
+    return reinterpret_cast<jlong>(ctx);
+}
+#endif
+
 JNIEXPORT void JNICALL
 Java_com_jpsubs_app_Native_whisperFree(JNIEnv *, jclass, jlong ctxPtr) {
     auto *ctx = reinterpret_cast<whisper_context *>(ctxPtr);
@@ -71,7 +107,7 @@ Java_com_jpsubs_app_Native_whisperFree(JNIEnv *, jclass, jlong ctxPtr) {
 JNIEXPORT jstring JNICALL
 Java_com_jpsubs_app_Native_whisperRun(JNIEnv *env, jclass, jlong ctxPtr, jfloatArray samples,
                                      jint threads, jint beamSize, jint mode, jint audioCtx,
-                                     jstring prompt, jint seq) {
+                                     jstring prompt, jint seq, jint maxTokens) {
     auto *ctx = reinterpret_cast<whisper_context *>(ctxPtr);
     if (!ctx) return env->NewStringUTF("");
 
@@ -92,7 +128,7 @@ Java_com_jpsubs_app_Native_whisperRun(JNIEnv *env, jclass, jlong ctxPtr, jfloatA
     p.temperature_inc  = 0.0f;     // never re-decode at higher temperature: that caused long stalls
     p.no_speech_thold  = 0.6f;
     p.audio_ctx        = audioCtx;
-    p.max_tokens       = 48;       // a subtitle line never needs more
+    p.max_tokens       = maxTokens; // scaled to the line length: stops runaway repeat loops
     g_run_seq.store(seq);
     p.abort_callback = abort_cb;
     p.abort_callback_user_data = nullptr;

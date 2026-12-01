@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object Engine {
     @Volatile var whisper = 0L; private set
+    @Volatile var loadedQuality: Quality? = null; private set
     @Volatile var vad = 0L; private set
     private val loadLock = Any()
     /** Only one Whisper run at a time, across sessions. */
@@ -17,15 +18,21 @@ object Engine {
     /** Ever-increasing id per Whisper run (used to cancel exactly one run). */
     val seq = AtomicInteger(0)
 
-    fun ensureLoaded(c: Context): Boolean = synchronized(loadLock) {
-        if (whisper != 0L && vad != 0L) return true
+    fun ensureLoaded(c: Context, quality: Quality): Boolean = synchronized(loadLock) {
+        if (whisper != 0L && vad != 0L && loadedQuality == quality) return true
         Models.install(c)
         Native.loadBackends(c.applicationInfo.nativeLibraryDir)
-        if (whisper == 0L) whisper = Native.whisperInit(Models.file(c, Models.WHISPER).absolutePath)
+        if (whisper != 0L && loadedQuality != quality) synchronized(runLock) {
+            Native.whisperFree(whisper); whisper = 0L; loadedQuality = null
+        }
+        if (whisper == 0L) {
+            whisper = Native.whisperInitAsset(c.assets, quality.asset)
+            if (whisper != 0L) loadedQuality = quality
+        }
         if (vad == 0L) vad = Native.vadInit(Models.file(c, Models.VAD).absolutePath)
         if (whisper != 0L) synchronized(runLock) {
             // Warm-up so the first real line isn't slow.
-            Native.whisperRun(whisper, FloatArray(17_600), 4, 1, 0, 96, "", -1)
+            Native.whisperRun(whisper, FloatArray(17_600), 4, 1, 0, 96, "", -1, 8)
         }
         whisper != 0L && vad != 0L
     }
