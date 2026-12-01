@@ -1,0 +1,7 @@
+build/
+.gradle/
+local.properties
+.idea/
+*.iml
+.cxx/
+app/src/main/cpp/whisper.cpp/
